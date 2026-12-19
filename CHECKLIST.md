@@ -368,7 +368,7 @@ try {
 
 **Fix:** turn on automatic backups, keep one copy with a different provider, and put a restore test in the calendar. Give AI coding tools a test database, not the live one.
 
-**To make your own copy of a Supabase project,** use the commands from Supabase's guide. You need the Supabase CLI, Docker Desktop and `psql`. Click **Connect** in the dashboard to get the connection string. Use the direct one, or the Session pooler one if your network doesn't support IPv6. Put it where you see `[CONNECTION_STRING]`, inside double quotes.
+**To make your own copy of a Supabase project,** use the commands from Supabase's guide. You need the Supabase CLI, Docker Desktop and `psql`. Click **Connect** in the dashboard to get the connection string. Use the direct one, or the Session pooler one if your network doesn't support IPv6. Replace its password placeholder with your database password. Then put it where you see `[CONNECTION_STRING]`, inside single quotes, so your terminal doesn't change special characters such as `$`.
 
 ```bash
 supabase db dump --remote=[CONNECTION_STRING] -f roles.sql --role-only
@@ -378,7 +378,17 @@ supabase db dump --remote=[CONNECTION_STRING] -f data.sql --use-copy --data-only
 
 **You need all three files.** The second command saves the table structure with none of your data. Keep both `-x` parts, because they leave out two Storage tables that Supabase's guide excludes. Without `--remote`, the tool copies the database on your own computer, not the live one.
 
-**Then test it.** Create a new, empty project. If the old one used database webhooks or extra extensions, turn those on first. Then restore, using the **new** project's connection string:
+**Then test it.** Create a new, empty project. If the old one used database webhooks or extra extensions, turn those on first.
+
+**Close the new project's default permissions before you restore.** Supabase warns that restored tables and functions get the new project's defaults, which can allow more than your old project did. Run this in the new project's SQL editor:
+
+```sql
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM anon, authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON FUNCTIONS FROM anon, authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM anon, authenticated;
+```
+
+Then restore, using the **new** project's connection string:
 
 ```bash
 psql \
@@ -391,11 +401,15 @@ psql \
   --dbname [CONNECTION_STRING]
 ```
 
-If one step fails, nothing is restored, so you never get half a database. The `session_replication_role` line turns triggers off while the data loads. Compare the number of rows, and check that a test user can sign in. Until you've done that, you don't know that you have a backup.
+If one step fails, nothing is restored, so you never get half a database. The `session_replication_role` line turns triggers off while the data loads. Compare the number of rows. Sign in as a test user, sign up as a new one, and try to open a private record and a private file as the wrong user. Until you've done that, you don't know that you have a backup.
 
 **The encryption key isn't in these files.** If you use Supabase Vault or pgsodium, the backup holds only the encrypted values, and a new project can't read them until you copy the old project's root key across. Get that key before you pause or delete the old project, and store it like a password, away from the backup. Supabase's guide has the steps.
 
-Uploaded files, Edge Functions, API keys, and sign-in and Realtime settings need copying separately.
+**These need copying separately too:**
+
+- Uploaded files, Edge Functions, API keys, and sign-in and Realtime settings.
+- Triggers and access rules you added to Supabase's own `auth` and `storage` areas, such as a trigger that creates a profile at sign-up, or rules on who can open a file. Supabase's guide shows how, under [Schema changes to auth and storage](https://supabase.com/docs/guides/platform/migrating-within-supabase/backup-restore).
+- Passwords of any database logins you created yourself.
 
 **Watch out:** Supabase says its database backups don't include the files in Storage. It backs up Pro, Team and Enterprise projects daily, and tells Free plan users to export their data regularly. Treat the dump like customer data, and the connection string like a password, because it contains one.
 

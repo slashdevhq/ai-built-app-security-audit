@@ -321,6 +321,15 @@ class Behavior(unittest.TestCase):
         self.assertIn(9, checks({"a.tsx": line % "\\"}))
         self.assertNotIn(9, checks({"a.tsx": line % "\\\\"}))
 
+    def test_long_settings_and_comments_are_still_read(self):
+        headers = ", ".join(f"'X-Demo-Header-{n}'" for n in range(25))
+        cors = "app.use(cors({ origin: true, allowedHeaders: [%s], credentials: true }));"
+        self.assertIn(16, checks({"a.js": cors % headers}))
+        rule = "match /a/{b} { allow read, // " + "why " * 40 + "\n write: if true; }"
+        self.assertIn(2, checks({"firestore.rules": rule}))
+        split = "<script dangerouslySetInnerHTML={{ __html: JSON.stringify(d)\n  .replace(/</g, '\\u003C') }} />"
+        self.assertIn(9, checks({"a.tsx": split}))
+
     def test_policy_named_only_in_notes_does_not_count(self):
         config = {"next.config.js": "module.exports = {}"}
         self.assertIn(19, checks({**config, "NOTES.md": "Add a Content-Security-Policy"}))

@@ -80,6 +80,8 @@ cd ai-built-app-security-audit
 python3 scan.py path/to/your/app
 ```
 
+Clone it next to your app, not inside it, or the scanner will also report the mistakes in our sample app.
+
 If you used Lovable, Bolt or Replit, get the code onto your computer first. Connect the project to GitHub or download it, if your tool offers that.
 
 **What it does:**
@@ -285,7 +287,7 @@ Only on code you own or have permission to review. The scanner reads a folder on
 ## How we wrote and tested this
 
 - **Sources:** each check links to official pages we opened on December 19, 2026, from Supabase, Firebase, Stripe, Next.js, MDN, OWASP and others. The order and the three groups are our own judgment.
-- **Tests:** 40 automated tests cover the scores above, the installed skill, the exit codes, odd files, long lines, and that keys are found but never printed. Run them with `python3 -m unittest discover tests`.
+- **Tests:** 41 automated tests cover the scores above, the installed skill, the exit codes, odd files, long lines, and that keys are found but never printed. Run them with `python3 -m unittest discover tests`.
 - **Noise:** we ran the scanner on three public open-source starter projects. It read 290 files and listed 16 things to look at. We used that to fix a false alarm, and we didn't check whether the rest are real problems.
 - **Fake keys:** every key in this repo is invented and says so.
 - **Not tested:** the checklist examples haven't been run together as one app. We ran the database policy, the git commands, the price and address checks and the browser policy on their own, and compared the rest with the official pages. We ran the restore command on a small test database of our own, but we haven't run the Supabase backup and restore against a real project. We also didn't run the npm 12 steps. Try everything on a test copy first. The Claude review was tried once, on our own sample app.

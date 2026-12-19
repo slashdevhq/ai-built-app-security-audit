@@ -344,7 +344,7 @@ def is_open(rule):
 
 def find_firebase(src):
     if src.kind == "rules":
-        for m in re.finditer(r"allow\s+[\w,\s]{1,100}(?::\s*if\s+([^;]{1,2000}))?;", src.code):
+        for m in re.finditer(r"allow\s+[\w,\s]{1,1000}(?::\s*if\s+([^;]{1,2000}))?;", src.code):
             rule = re.sub(r"\s+", " ", m.group(1) or "true").strip()
             check = 7 if "firebase.storage" in src.code else 2
             if is_open(rule):
@@ -492,7 +492,7 @@ PATTERNS = [
     (8, "py", r"(?:subprocess\.\w+|os\.system|os\.popen)\(\s*f['\"]", None, "Value pasted into a shell command. Pass a list instead", None),
     (8, "py", r"(?<![.\w])(?:eval|exec)\(\s*(?!['\"])", None, "Text run as code", None),
     (9, "js", r"dangerouslySetInnerHTML\s*=\s*\{\{\s*__html\s*:(?!\s*['\"])", r"(?i)sanitiz|purify|JSON\.stringify", "Text shown as raw HTML with no cleaning that we can see", None),
-    (9, "js", r"JSON\.stringify\([^;\n]{0,200}\.replace\(\s*/</g\s*,\s*['\"]\\u003c['\"]", None, "This replaces '<' with '<'. Write '\\\\u003c', with two backslashes", None),
+    (9, "js", r"JSON\.stringify\([^;]{0,200}\.replace\(\s*/</g\s*,\s*['\"]\\u003[cC]['\"]", None, "This replaces '<' with '<'. Write '\\\\u003c', with two backslashes", None),
     (9, "js html", r"\.innerHTML\s*\+?=(?!=)(?!\s*['\"][^'\"\n]*['\"]\s*;)", r"(?i)sanitiz|purify|JSON\.stringify", "Text shown as raw HTML with no cleaning that we can see", None),
     (9, "js", r"\bv-html\s*=|\{@html\s|\bset:html\s*=", r"(?i)sanitiz|purify|JSON\.stringify", "Text shown as raw HTML with no cleaning that we can see", None),
     (9, "html", r"\{\{[^}\n]*\|\s*safe\b", None, "Text shown as raw HTML with no cleaning that we can see", None),
@@ -503,7 +503,7 @@ PATTERNS = [
     (14, "py", r"\bDEBUG\s*=\s*True\b|\brun\([^)\n]{0,300}debug\s*=\s*True", None, "Debug mode is on", None),
     (14, "js", r"productionBrowserSourceMaps\s*:\s*true", None, "Your original source code is published to visitors", None),
     (14, "js", r"(?:\.json|\.send|Response\.json|new Response)\([^;\n]{0,120}\.stack\b", None, "Error details are sent to visitors", None),
-    (16, "js", r"\bcors\(\s*\{[^}]{0,300}?origin\s*:\s*(?:true|['\"]\*['\"])[^}]{0,300}?credentials\s*:\s*true", None, "Any website can make requests as your signed-in users", None),
+    (16, "js", r"\bcors\(\s*\{[^}]{0,900}?origin\s*:\s*(?:true|['\"]\*['\"])[^}]{0,900}?credentials\s*:\s*true", None, "Any website can make requests as your signed-in users", None),
     (16, "js", r"(?i:access-control-allow-origin)['\"]\s*[,:]\s*(?:req|request)\.headers|(?i:access-control-allow-origin)['\"]\s*[,:]\s*origin\b", r"(?i)allowed|allowlist", "Any website's address is accepted. Use a fixed list", None),
     (16, "py", r"allow_origins\s*=\s*\[\s*['\"]\*['\"]\s*\][^)]{0,500}allow_credentials\s*=\s*True", None, "Any website can make requests as your signed-in users", None),
 ]
