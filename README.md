@@ -304,8 +304,8 @@ Only on code you own or have permission to review. The scanner reads a folder on
 |---|---|
 | A person to review your AI-built app before launch | [AI code security audit](https://slashdev.io/ai-code-security-audit) |
 | A penetration test or a cloud security review | [Security services](https://slashdev.io/security-services) |
-| Help turning a prototype into a real product | [MVP development](https://slashdev.io/software-services/mvp-development) |
-| An AI agent with sensible limits | [AI agent development](https://slashdev.io/ai-agent-development) |
+| To keep each customer's data separate | [Our guide to data isolation](https://slashdev.io/playbooks/multi-tenant-data-isolation-rls-audits-ai-saas) |
+| AI that is secure enough for a larger company | [Security for company AI](https://slashdev.io/enterprise-ai/enterprise-ai-security-soc2-vpc-governance) |
 
 Not sure which one fits? **[Book a call](https://slashdev.io/book)**.
 
