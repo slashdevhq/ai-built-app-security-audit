@@ -380,7 +380,7 @@ supabase db dump --remote=[CONNECTION_STRING] -f data.sql --use-copy --data-only
 
 **Then test it.** Create a new, empty project. If the old one used database webhooks or extra extensions, turn those on first.
 
-**Close the new project's default permissions before you restore.** Supabase warns that restored tables and functions get the new project's defaults, which can allow more than your old project did. Run this in the new project's SQL editor:
+**Close the new project's default permissions before you restore.** Supabase warns that restored tables and functions get the new project's defaults, which can allow more than your old project did. Run this in the new project's SQL editor, and again before any later restore into the same project:
 
 ```sql
 ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM anon, authenticated;
