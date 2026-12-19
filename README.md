@@ -86,7 +86,8 @@ If you used Lovable, Bolt or Replit, get the code onto your computer first. Conn
 
 - Reads your code files, and tells you where to look and why.
 - Never changes a file, goes online or runs your code.
-- Never prints a secret. You get the file, the line and the type of key.
+- Never prints a secret. You get the file, the line and the type of key. It opens `.env` files to read the names, and throws the values away.
+- Skips links and other special files, and lists them as "not read".
 - Ends with exit code 1 if something needs a look before launch, so you can use it in automated checks.
 
 **Want to see it work first?** Run it on our made-up app, which is unsafe on purpose:
@@ -128,6 +129,8 @@ A match means look at this, not that anything has gone wrong. No match is not pr
 
 **Trust the second number more.** We wrote the sample app alongside the scanner, so it scores well there. Then we wrote the second set, with the same kinds of mistakes in other frameworks and styles. On the first run it caught 16 of 30. That run showed us one bug, which we fixed, and now it catches 17. We left the other misses in.
 
+A later review found more gaps in the scanner, such as an open delete at an address like `/api/contacts`, and Firebase test mode. We fixed them and added tests. The scores stayed the same, because neither set included those mistakes. That's another reason not to read too much into a score.
+
 We also wrote both sets and the answers, so **this isn't a benchmark and doesn't predict results on your app.**
 
 **What it missed in the sample app:**
@@ -159,6 +162,14 @@ cp scan.py ~/.claude/skills/ai-app-security-audit/
 ```
 
 Open your project in Claude Code and type `/ai-app-security-audit`. It tells Claude to report first, and to change nothing until you ask.
+
+**Telling Claude not to open `.env` is an instruction, not a lock.** The skill asks it not to, and it could still happen. For a stronger limit, add this to `.claude/settings.json` in your project:
+
+```json
+{ "permissions": { "deny": ["Read(./.env)", "Read(./.env.*)"] } }
+```
+
+That blocks Claude's own file tools, but [a script it runs could still open the file](https://code.claude.com/docs/en/permissions). The safest choice is to keep live keys out of the folder while an AI tool works in it.
 
 **Claude can miss things and be wrong.** We tested the scanner, not how often Claude's review is right. Ask it for the file and line behind each claim. The format follows the [Claude Code skills documentation](https://code.claude.com/docs/en/skills).
 
@@ -259,10 +270,10 @@ Only on code you own or have permission to review. The scanner reads a folder on
 ## How we wrote and tested this
 
 - **Sources:** each check links to official pages we opened on December 19, 2026, from Supabase, Firebase, Stripe, Next.js, MDN, OWASP and others. The order and the three groups are our own judgment.
-- **Tests:** 20 automated tests cover the scores above, the exit codes, and that keys are found but never printed. Run them with `python3 -m unittest discover tests`.
-- **Noise:** we ran the scanner on three public open-source starter projects. It read 286 files and listed 16 things to look at. We used that to fix a false alarm, and we didn't check whether the rest are real problems.
+- **Tests:** 33 automated tests cover the scores above, the exit codes, odd files, long lines, and that keys are found but never printed. Run them with `python3 -m unittest discover tests`.
+- **Noise:** we ran the scanner on three public open-source starter projects. It read 290 files and listed 16 things to look at. We used that to fix a false alarm, and we didn't check whether the rest are real problems.
 - **Fake keys:** every key in this repo is invented and says so.
-- **Not tested:** the code examples in the checklist are short and haven't been run as a full app. Try them on a test copy first. We also haven't measured how good the Claude review is.
+- **Not tested:** the checklist examples haven't been run together as one app. We ran the database policy, the git commands, the price and address checks and the browser policy on their own, and compared the rest with the official pages. We didn't run the Supabase backup commands against a real project. Try everything on a test copy first. We also haven't measured how good the Claude review is.
 
 **Found a mistake, a miss or a false alarm?** [Tell us](CONTRIBUTING.md), with made-up code that shows it.
 

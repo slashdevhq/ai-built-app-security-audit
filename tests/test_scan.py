@@ -6,11 +6,15 @@ Realistic-looking keys are built here at run time, so no key-shaped text is save
 import ast
 import base64
 import contextlib
+import hashlib
 import io
 import json
+import os
 import struct
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -70,7 +74,7 @@ def git_index(names):
     for name in names:
         entry = bytes(60) + struct.pack(">H", len(name)) + name.encode()
         data += entry + bytes(8 - len(entry) % 8)
-    return data
+    return data + hashlib.sha1(data).digest()
 
 
 class Scores(unittest.TestCase):
@@ -126,6 +130,15 @@ class Secrets(unittest.TestCase):
         self.assertEqual(run({"node_modules/x/a.js": f"x('{key}')", "a.js": ""})[0], 0)
 
 
+    def test_several_keys_on_one_line_are_all_counted(self):
+        stripe, aws = KEYS["Stripe secret key"], KEYS["AWS access key"]
+        with project({"dist/a.js": f"x('{stripe}','{stripe}9','{stripe}','{aws}')"}) as root:
+            found = [f.what for f in scan.scan(root)["findings"]]
+        self.assertEqual(len(found), 2)
+        self.assertTrue(any("Stripe" in w and "2 different keys on this line" in w for w in found))
+        self.assertTrue(any("AWS" in w for w in found))
+
+
 class SettingsFiles(unittest.TestCase):
     def test_settings_file_saved_in_git(self):
         code, text = run({".env": f"API_KEY={BODY}\n", ".git/index": git_index([".env", "src/a.ts"])})
@@ -141,6 +154,52 @@ class SettingsFiles(unittest.TestCase):
         self.assertNotIn(BODY, text)
 
 
+    def test_parent_repo_is_checked_when_scanning_a_subfolder(self):
+        files = {"web/.env": "A=1\n", ".git/index": git_index(["web/.env"])}
+        with project(files) as root:
+            self.assertEqual([f.file for f in scan.scan(root / "web")["findings"]], [".env"])
+        files[".git/index"] = git_index([".env"])  # a different file with the same name
+        with project(files) as root:
+            self.assertEqual(scan.scan(root / "web")["findings"], [])
+
+    def test_git_file_we_cannot_read_is_reported(self):
+        for index in (b"DIRC" + struct.pack(">II", 4, 0), git_index([".env"])[:-1] + b"?", b""):
+            with self.subTest(index=index[:12]):
+                self.assertIn("couldn't check if .env is saved in git", run({".env": "A=1\n", ".git/index": index})[1])
+        self.assertIn("couldn't check", run({".env": "A=1\n", ".git": "gitdir: /somewhere/else"})[1])
+        self.assertNotIn("couldn't check", run({".env": "A=1\n"})[1])
+
+    def test_linked_settings_file_is_not_followed(self):
+        with project({"outside/real": "VITE_STRIPE_SECRET_KEY=x\n", "app/a.js": ""}) as root:
+            os.symlink(root / "outside/real", root / "app/.env")
+            os.symlink(root / "outside", root / "app/linked")
+            result = scan.scan(root / "app")
+        self.assertEqual(result["findings"], [])
+        self.assertEqual(result["files"], 1)
+        self.assertEqual(result["skipped"], [".env (not a regular file)", "linked (not a regular file)"])
+
+    def test_named_pipe_does_not_hang(self):
+        with project({"a.js": ""}) as root:
+            os.mkfifo(root / ".env")
+            os.mkfifo(root / "b.js")
+            done = subprocess.run([sys.executable, str(HERE.parent / "scan.py"), str(root)], capture_output=True, text=True, timeout=10)
+        self.assertEqual(done.returncode, 0)
+        self.assertIn("Not read: .env (not a regular file), b.js (not a regular file)", done.stdout)
+
+    def test_line_without_equals_is_never_printed(self):
+        code, text = run({".env": "VITE_SECRET_" + BODY + "\n"})
+        self.assertEqual(code, 0)
+        self.assertNotIn(BODY, text)
+
+    def test_real_key_in_example_file(self):
+        for name in (".env.example", ".env.production.sample", "env.template"):
+            with self.subTest(name=name):
+                code, text = run({name: f"STRIPE={KEYS['Stripe secret key']}\n"})
+                self.assertEqual(code, 1)
+                self.assertNotIn(BODY, text)
+        self.assertEqual(run({".env.example": "STRIPE=sk_" + "live_your_key_goes_here\n"})[0], 0)
+
+
 class Behavior(unittest.TestCase):
     ROUTE = "export async function DELETE(req) {\n  %s\n  await db.note.delete({ where: { name } });\n}"
 
@@ -153,6 +212,58 @@ class Behavior(unittest.TestCase):
         path = "app/api/notes/route.ts"
         self.assertIn(4, checks({path: self.ROUTE % "// await requireUser();"}))
         self.assertNotIn(4, checks({path: self.ROUTE % "await requireUser();"}))
+
+    def test_open_addresses_must_match_a_whole_segment(self):
+        def flagged(path, method="POST"):
+            code = f"export async function {method}(req) {{\n await db.note.create({{ data: {{ a: 1 }} }});\n}}"
+            return 4 in checks({path: code})
+        for path in ("contact", "newsletter/subscribe", "auth/register", "auth/[...all]"):
+            self.assertFalse(flagged(f"app/api/{path}/route.ts"), path)
+        for path in ("contacts", "healthcare-records", "contact/export", "db/reset", "auth/users"):
+            self.assertTrue(flagged(f"app/api/{path}/route.ts"), path)
+        for method in ("DELETE", "PUT", "PATCH"):
+            for path in ("contact", "auth/register", "webhooks/settings"):
+                code = f"import {{ createHmac }} from 'crypto';\nexport async function {method}(req) {{ await db.note.delete({{}}); }}"
+                self.assertIn(4, checks({f"app/api/{path}/route.ts": code}), (method, path))
+
+    def test_open_addresses_in_other_styles(self):
+        self.assertNotIn(4, checks({"a.js": "app.post('/api/contact', (q, r) => db.m.create({ a: 1 }))"}))
+        self.assertIn(4, checks({"a.js": "app.post('/api/contacts', (q, r) => db.m.create({ a: 1 }))"}))
+        self.assertIn(4, checks({"a.js": "app.delete('/api/contact', (q, r) => db.m.delete({ a: 1 }))"}))
+        self.assertIn(4, checks({"pages/api/contact.ts": "export default (q) => { if (q.method === 'DELETE') db.m.delete({}) }"}))
+        self.assertNotIn(4, checks({"a.ts": "'use server';\nexport async function signUp() { await db.user.create({ a }) }"}))
+        self.assertIn(4, checks({"a.ts": "'use server';\nexport async function resetContacts() { await db.user.create({ a }) }"}))
+        self.assertIn(4, checks({"a.py": '@app.route("/contact", methods=["DELETE"])\ndef c():\n  db.session.delete(x)'}))
+
+    def test_limited_ai_endpoint_that_writes_still_needs_a_login(self):
+        code = "export async function POST() { await ratelimit.limit(ip); await generateText({}); await db.a.delete({}); }"
+        self.assertIn(4, checks({"app/api/x/route.ts": code}))
+
+    def test_firebase_test_mode(self):
+        rule = "service cloud.firestore { match /a/{b} { allow read, write: if %s; } }"
+        for open_rule in ("request.time < timestamp.date(2027, 1, 18)", "true", "isOwner() || request.time < timestamp.date(2027, 1, 18)"):
+            self.assertIn(2, checks({"firestore.rules": rule % open_rule}), open_rule)
+        for closed in ("request.auth.uid == b && request.time < timestamp.date(2027, 1, 18)", "isOwner()"):
+            self.assertNotIn(2, checks({"firestore.rules": rule % closed}), closed)
+        self.assertIn(2, checks({"database.rules.json": '{"rules": {".read": "now < 1800000000000"}}'}))
+        self.assertNotIn(2, checks({"database.rules.json": '{"rules": {".read": "$uid === auth.uid && now < 18"}}'}))
+
+    def test_sql_in_strings(self):
+        for code in ("q(`select a from b where c = ${d}`)", "q('select a from b where c = ' + d)",
+                     "q('select a from b' + ' where c = ' + d)", "q(\"delete from b where c = '\" + d + \"'\")"):
+            self.assertIn(8, checks({"a.js": code}), code)
+        for code in ("q(sql`select a from b where c = ${d}`)", "q('select a from b' + ' where c = $1', [d])", "q(`select a from b`)"):
+            self.assertNotIn(8, checks({"a.js": code}), code)
+
+    def test_long_lines_are_not_slow(self):
+        pieces = ["'select a from ", "`select a from ", "\"update a set ", "f'select ", "execute('", "run(", "a=", "a" * 40,
+                  "postgres://a:", "eyJaaaaaaaaaaaa-", "VITE_OPENAI_", "console.log(", " ", "'a' + ", "cors({ origin: true", "fetch("]
+        for name in ("app/api/x/route.ts", "a.py", "a.sql"):
+            for piece in pieces:
+                with self.subTest(name=name, piece=piece):
+                    start = time.perf_counter()
+                    run({name: "export async function GET() {" + piece * (120_000 // len(piece))})
+                    self.assertLess(time.perf_counter() - start, 2)
 
     def test_rls_turned_on_in_another_file(self):
         table = {"supabase/1.sql": "create table public.notes (id int);"}
@@ -196,7 +307,7 @@ class Behavior(unittest.TestCase):
         tree = ast.parse((HERE.parent / "scan.py").read_text())
         used = {n.name.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.Import) for n in node.names}
         used |= {node.module.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
-        self.assertEqual(used, {"argparse", "base64", "json", "os", "re", "struct", "sys", "collections", "pathlib"})
+        self.assertEqual(used, {"argparse", "base64", "bisect", "hashlib", "json", "os", "re", "stat", "struct", "sys", "collections", "pathlib"})
 
 
 if __name__ == "__main__":

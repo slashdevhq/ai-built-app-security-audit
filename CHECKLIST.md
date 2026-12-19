@@ -29,7 +29,14 @@ The code is for Next.js, Supabase and Stripe because they are common. `requireUs
 
 **Why it matters:** anything in the browser can be read by every visitor, so a secret key there lets strangers use your account.
 
-**Check your app:** build it, then search the built files for `sk_`, `sk-`, `sb_secret_` and `service_role`. Look for secret names that start with `NEXT_PUBLIC_` or `VITE_`. Check that your `.env` file isn't saved in git: `git ls-files | grep .env`. Also check old versions: `git log --all --oneline -- .env`.
+**Check your app:** build it, then search the built files for `sk_`, `sk-`, `sb_secret_` and `service_role`. Look for secret names that start with `NEXT_PUBLIC_` or `VITE_`. Then check that no `.env` file is, or ever was, saved in git:
+
+```bash
+git ls-files ':(top,glob)**/.env*'                  # saved now
+git log --all --oneline -- ':(top,glob)**/.env*'    # saved at any time
+```
+
+A `.env.example` file is fine, as long as it has no real keys in it.
 
 **Fix:** replace the key first, because deleting it from the code doesn't undo the leak. Then read it on the server only.
 
@@ -44,7 +51,7 @@ const key = process.env.OPENAI_API_KEY;
 
 **Some keys are meant to be public:** Supabase publishable keys, Stripe `pk_` keys and most Firebase web keys. They are safe only if your database rules are right. Firebase warns that the key's allowed list should not include the Gemini API.
 
-**Scanner:** good at known key formats. It doesn't read git history.
+**Scanner:** good at known key formats, including in `.env.example` files. It can tell you if a `.env` file is saved in git now, but it doesn't read git history.
 
 **Sources:** [Next.js](https://nextjs.org/docs/app/guides/environment-variables), [Vite](https://vite.dev/guide/env-and-mode), [Supabase](https://supabase.com/docs/guides/getting-started/api-keys), [Stripe](https://docs.stripe.com/keys-best-practices), [Firebase](https://firebase.google.com/docs/projects/api-keys)
 
@@ -52,7 +59,7 @@ const key = process.env.OPENAI_API_KEY;
 
 **Why it matters:** with Supabase and Firebase the browser talks to the database directly, so the database rules may be the only thing protecting your customers' data.
 
-**Check your app:** in Supabase, confirm every table in an exposed schema has Row Level Security (RLS) on, then read each policy. In Firebase, read your rules and look for `if true`. Then sign in as test account B and confirm you can't see anything that belongs to A. Repeat it signed out.
+**Check your app:** in Supabase, confirm every table in an exposed schema has Row Level Security (RLS) on, then read each policy. In Firebase, read your rules and look for `if true`, and for test mode rules such as `if request.time < ...`, which are open to everyone until that date. Then sign in as test account B and confirm you can't see anything that belongs to A. Repeat it signed out.
 
 **Fix:**
 
@@ -72,7 +79,7 @@ match /orders/{orderId} {
 
 **Watch out:** "signed in" isn't the same as "owner". Database views skip RLS by default in Supabase, so set `security_invoker = true` on Postgres 15 and newer.
 
-**Scanner:** sees missing RLS, open policies and "any signed-in user" in Firebase rules. It can't tell whether a custom rule is right, and it can't see changes made in the dashboard.
+**Scanner:** sees missing RLS, open policies, and Firebase rules that are open, in test mode or pass any signed-in user. It can't tell whether a custom rule is right, and it can't see changes made in the dashboard.
 
 **Sources:** [Supabase RLS](https://supabase.com/docs/guides/database/postgres/row-level-security), [Firebase insecure rules](https://firebase.google.com/docs/rules/insecure-rules), [Firestore conditions](https://firebase.google.com/docs/firestore/security/rules-conditions)
 
@@ -92,11 +99,11 @@ const booking = await db.booking.findFirst({
 if (!booking) return new Response('Not found', { status: 404 });
 ```
 
-**Watch out:** long random ids make guessing harder, but they aren't permission. Ids get shared in links and emails.
+**Watch out:** long random ids make guessing harder, but they aren't permission. Ids get shared in links and emails. Also, Prisma treats `undefined` in a filter as "not set", so an empty `user.id` would remove the owner check. Make sure `requireUser()` stops when nobody is signed in.
 
 **Scanner:** partly. It flags some lookups by id with no owner in sight. It can't tell whether the check is right, and it misses many styles.
 
-**Sources:** [OWASP API1:2023](https://api-security.owasp.org/editions/2023/en/0xa1-broken-object-level-authorization/), [OWASP on record ids](https://cheatsheetseries.owasp.org/cheatsheets/Insecure_Direct_Object_Reference_Prevention_Cheat_Sheet.html)
+**Sources:** [Prisma on undefined](https://www.prisma.io/docs/orm/prisma-client/special-fields-and-types/null-and-undefined), [OWASP API1:2023](https://api-security.owasp.org/editions/2023/en/0xa1-broken-object-level-authorization/), [OWASP on record ids](https://cheatsheetseries.owasp.org/cheatsheets/Insecure_Direct_Object_Reference_Prevention_Cheat_Sheet.html)
 
 ### 4. Admin actions
 
@@ -133,22 +140,23 @@ export async function removeMember(memberId: string) {
 ```ts
 const body = await request.json();
 
-// Only these two fields can ever change
-await db.user.update({
-  where: { id: user.id },
-  data: { displayName: String(body.displayName), city: String(body.city) },
-});
+// Only these two fields can ever change, and only if they were sent as text
+const data: { displayName?: string; city?: string } = {};
+if (typeof body.displayName === 'string') data.displayName = body.displayName;
+if (typeof body.city === 'string') data.city = body.city;
+await db.user.update({ where: { id: user.id }, data });
 
 // The browser sends which plan, never what it costs
+const PRICES: Record<string, number> = { basic: 900, pro: 2900 };
+if (!Object.hasOwn(PRICES, body.plan)) return new Response('Unknown plan', { status: 400 });
 const price = PRICES[body.plan];
-if (!price) return new Response('Unknown plan', { status: 400 });
 ```
 
-**Watch out:** in Supabase, users can edit their own `user_metadata`. Never keep a role there.
+**Watch out:** check the plan with `Object.hasOwn`, not `if (PRICES[body.plan])`. Every JavaScript object has built-in names such as `constructor`, and those would pass. In Supabase, users can edit their own `user_metadata`, so never keep a role there.
 
 **Scanner:** partly. It sees the common patterns. Rename the variable and it may miss it.
 
-**Sources:** [OWASP mass assignment](https://cheatsheetseries.owasp.org/cheatsheets/Mass_Assignment_Cheat_Sheet.html), [OWASP input validation](https://cheatsheetseries.owasp.org/cheatsheets/Input_Validation_Cheat_Sheet.html), [Supabase RLS](https://supabase.com/docs/guides/database/postgres/row-level-security)
+**Sources:** [MDN Object.hasOwn](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Object/hasOwn), [OWASP mass assignment](https://cheatsheetseries.owasp.org/cheatsheets/Mass_Assignment_Cheat_Sheet.html), [OWASP input validation](https://cheatsheetseries.owasp.org/cheatsheets/Input_Validation_Cheat_Sheet.html), [Supabase RLS](https://supabase.com/docs/guides/database/postgres/row-level-security)
 
 ### 6. Webhooks
 
@@ -186,14 +194,15 @@ try {
 ```ts
 const file = await db.file.findFirst({ where: { id, userId: user.id } });
 if (!file) return new Response('Not found', { status: 404 });
-const { data } = await supabase.storage.from('contracts').createSignedUrl(file.path, 60);
+const { data, error } = await supabase.storage.from('contracts').createSignedUrl(file.path, 60); // 60 seconds
+if (error) return new Response('Not available', { status: 500 });
 ```
 
 **Also check uploads:** limit the size, allow only the file types you need, and choose the stored file name yourself.
 
 **Scanner:** sees buckets made public in code or SQL. It can't see dashboard settings, and it can't tell a logo from a passport.
 
-**Sources:** [Supabase storage access](https://supabase.com/docs/guides/storage/security/access-control), [Firebase insecure rules](https://firebase.google.com/docs/rules/insecure-rules), [OWASP file upload](https://cheatsheetseries.owasp.org/cheatsheets/File_Upload_Cheat_Sheet.html)
+**Sources:** [Supabase signed links](https://supabase.com/docs/reference/javascript/storage-from-createsignedurl), [Supabase storage access](https://supabase.com/docs/guides/storage/security/access-control), [Firebase insecure rules](https://firebase.google.com/docs/rules/insecure-rules), [OWASP file upload](https://cheatsheetseries.owasp.org/cheatsheets/File_Upload_Cheat_Sheet.html)
 
 ### 8. SQL and commands
 
@@ -219,7 +228,7 @@ subprocess.run(["convert", safe_path, "out.png"], check=True)  # a list, and no 
 
 **Scanner:** good when the value is pasted in directly. It misses SQL that is built up in steps.
 
-**Sources:** [OWASP SQL injection](https://cheatsheetseries.owasp.org/cheatsheets/SQL_Injection_Prevention_Cheat_Sheet.html), [OWASP commands](https://cheatsheetseries.owasp.org/cheatsheets/OS_Command_Injection_Defense_Cheat_Sheet.html), [Python subprocess](https://docs.python.org/3/library/subprocess.html)
+**Sources:** [Prisma raw queries](https://www.prisma.io/docs/orm/prisma-client/using-raw-sql/raw-queries), [OWASP SQL injection](https://cheatsheetseries.owasp.org/cheatsheets/SQL_Injection_Prevention_Cheat_Sheet.html), [OWASP commands](https://cheatsheetseries.owasp.org/cheatsheets/OS_Command_Injection_Defense_Cheat_Sheet.html), [Python subprocess](https://docs.python.org/3/library/subprocess.html)
 
 ### 9. Text shown as HTML
 
@@ -295,19 +304,18 @@ const input = String(question).slice(0, 2000);
 **Fix:** allow only known sites, and don't follow redirects.
 
 ```ts
-const ALLOWED_HOSTS = new Set(['images.example.com']);
-const target = new URL(input);
-if (target.protocol !== 'https:' || !ALLOWED_HOSTS.has(target.hostname)) {
+const ALLOWED = new Set(['https://images.example.com']);
+if (!URL.canParse(input) || !ALLOWED.has(new URL(input).origin)) {
   return new Response('Not allowed', { status: 400 });
 }
-const response = await fetch(target, { redirect: 'error' });
+const response = await fetch(input, { redirect: 'error' });
 ```
 
 If you must accept any site, follow the OWASP guide. It's harder than it looks.
 
 **Scanner:** partly. It follows the address one step.
 
-**Source:** [OWASP SSRF](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html)
+**Sources:** [MDN fetch options](https://developer.mozilla.org/en-US/docs/Web/API/RequestInit), [OWASP SSRF](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html)
 
 ### 13. Passwords and sessions
 
@@ -318,17 +326,18 @@ If you must accept any site, follow the OWASP guide. It's harder than it looks.
 **Fix:** use a well-known login service or library. If you must store passwords, OWASP recommends Argon2id. Never use MD5, SHA-1 or plain SHA-256 for them.
 
 ```ts
+const cookieStore = await cookies(); // from 'next/headers'
 cookieStore.set('session', sessionId, {
   httpOnly: true,
   secure: true,
   sameSite: 'lax',
-  maxAge: 60 * 60 * 24 * 7,
+  maxAge: 60 * 60 * 24 * 7, // 7 days, in seconds
 });
 ```
 
 **Scanner:** partly. It flags fast hashes used on passwords, login cookies without `httpOnly` and tokens in `localStorage`. Some login libraries use `localStorage` by design, and it won't see that.
 
-**Sources:** [OWASP password storage](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html), [OWASP sessions](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html), [MDN Set-Cookie](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Set-Cookie)
+**Sources:** [Next.js cookies](https://nextjs.org/docs/app/api-reference/functions/cookies), [OWASP password storage](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html), [OWASP sessions](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html), [MDN Set-Cookie](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Set-Cookie)
 
 ### 14. Debug output
 
@@ -359,15 +368,24 @@ try {
 
 **Fix:** turn on automatic backups, keep one copy with a different provider, and put a restore test in the calendar. Give AI coding tools a test database, not the live one.
 
+To make your own copy of a Supabase project, link it once, then run all three commands:
+
 ```bash
-supabase db dump --file backup.sql
+supabase link
+supabase db dump --remote -f roles.sql --role-only
+supabase db dump --remote -f schema.sql
+supabase db dump --remote -f data.sql --use-copy --data-only
 ```
+
+**You need all three files.** On its own, `supabase db dump` saves the table structure with none of your data, and without `--remote` it copies the database on your own computer, not the live one. Older versions of the tool use `--linked` instead of `--remote`.
+
+**Then test it.** Restore into a new, empty project, using the order in Supabase's guide: roles, schema, data. Compare the number of rows, and check that a test user can sign in. Until you've done that, you don't know that you have a backup. Settings, Edge Functions, API keys and uploaded files need copying separately.
 
 **Watch out:** Supabase says its database backups don't include the files in Storage. It backs up Pro, Team and Enterprise projects daily, and tells Free plan users to export their data regularly. Treat the dump like customer data.
 
 **Scanner:** can't check this.
 
-**Sources:** [Supabase backups](https://supabase.com/docs/guides/platform/backups), [Firestore backups](https://firebase.google.com/docs/firestore/backups)
+**Sources:** [Supabase CLI: db dump](https://supabase.com/docs/reference/cli/supabase-db-dump), [Supabase backup and restore with the CLI](https://supabase.com/docs/guides/platform/migrating-within-supabase/backup-restore), [Supabase backups](https://supabase.com/docs/guides/platform/backups), [Firestore backups](https://firebase.google.com/docs/firestore/backups)
 
 ### 16. Other websites
 
@@ -383,7 +401,7 @@ app.use(cors({ origin: ['https://app.example.com'], credentials: true }));
 
 **Scanner:** good at the common versions.
 
-**Sources:** [MDN CORS](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CORS), [MDN Access-Control-Allow-Origin](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Access-Control-Allow-Origin)
+**Sources:** [Express cors](https://expressjs.com/en/resources/middleware/cors.html), [MDN CORS](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CORS), [MDN Access-Control-Allow-Origin](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Access-Control-Allow-Origin)
 
 ### 17. Packages
 
@@ -398,11 +416,13 @@ npm ci --ignore-scripts
 npm audit
 ```
 
+`npm ci` needs a lockfile, and stops if it doesn't match `package.json`. If a package stops working without its install script, run `npm rebuild <package>` for that one only.
+
 Then turn on Dependabot alerts if your code is on GitHub. Update the packages with serious findings first.
 
 **Scanner:** sees missing lockfiles and loose versions. It doesn't look up known flaws, because it never goes online.
 
-**Sources:** [npm ci](https://docs.npmjs.com/cli/v11/commands/npm-ci/), [OWASP npm security](https://cheatsheetseries.owasp.org/cheatsheets/NPM_Security_Cheat_Sheet.html), [GitHub Dependabot alerts](https://docs.github.com/en/code-security/concepts/supply-chain-security/dependabot-alerts)
+**Sources:** [npm ci](https://docs.npmjs.com/cli/v11/commands/npm-ci/), [npm audit](https://docs.npmjs.com/cli/v11/commands/npm-audit/), [npm rebuild](https://docs.npmjs.com/cli/v11/commands/npm-rebuild/), [OWASP npm security](https://cheatsheetseries.owasp.org/cheatsheets/NPM_Security_Cheat_Sheet.html), [GitHub Dependabot alerts](https://docs.github.com/en/code-security/concepts/supply-chain-security/dependabot-alerts)
 
 ---
 
@@ -449,9 +469,11 @@ module.exports = {
 };
 ```
 
+**Report-only protects nothing yet.** It lists what it would have blocked in the browser's Console tab. To collect those reports from real visitors, add a `report-to` address. Expect a long list at first, because Next.js uses inline scripts. Its guide shows how to allow them with a nonce, a one-time code. When the list is clean, rename the header to `Content-Security-Policy`. That is when it starts to work.
+
 **Scanner:** tells you if it finds no policy in a Next.js project. Your host may add one.
 
-**Sources:** [MDN Content-Security-Policy](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Content-Security-Policy), [Next.js CSP](https://nextjs.org/docs/app/guides/content-security-policy)
+**Sources:** [MDN report-only](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Content-Security-Policy-Report-Only), [MDN Content-Security-Policy](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Content-Security-Policy), [Next.js CSP](https://nextjs.org/docs/app/guides/content-security-policy)
 
 ### 20. Noticing a problem
 

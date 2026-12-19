@@ -11,9 +11,12 @@ Exit codes: 0 = nothing in the "stop" group, 1 = look before launch, 2 = could n
 """
 import argparse
 import base64
+import bisect
+import hashlib
 import json
 import os
 import re
+import stat
 import struct
 import sys
 from collections import namedtuple
@@ -67,9 +70,10 @@ class Source:
     def __init__(self, path, rel, kind, raw, bundle=False):
         self.path, self.rel, self.kind, self.raw, self.bundle = path, rel, kind, raw, bundle
         self.code = blank_comments(raw, kind)
+        self.newlines = [m.start() for m in re.finditer("\n", raw)]
 
     def line(self, pos):
-        return self.raw.count("\n", 0, pos) + 1
+        return bisect.bisect_left(self.newlines, pos) + 1
 
     def finding(self, check, pos, what, level=None):
         return Finding(level or CHECKS[check][0], check, self.rel, self.line(pos), what)
@@ -114,8 +118,19 @@ def blank_comments(text, kind):
 
 # ---------- Reading the folder ----------
 
+EXAMPLE = re.compile(r"example|sample|template|dist")
+
+
 def is_env_file(name):
-    return name == ".env" or (name.startswith(".env.") and not re.search(r"example|sample|template|dist", name))
+    return name == ".envrc" or name.endswith(".env") or name.startswith((".env.", "env."))
+
+
+def is_regular(path):
+    """True for an ordinary file. Links, pipes and devices are never opened."""
+    try:
+        return stat.S_ISREG(path.lstat().st_mode)
+    except OSError:
+        return False
 
 
 def read_folder(root):
@@ -123,6 +138,7 @@ def read_folder(root):
     for folder, dirs, files in os.walk(root):
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
         rel_folder = Path(folder).relative_to(root)
+        skipped += [f"{(rel_folder / d).as_posix()} (not a regular file)" for d in dirs if (Path(folder) / d).is_symlink()]
         parts = rel_folder.parts
         if ".next" in parts:  # only the part that is sent to visitors
             here = parts[parts.index(".next") + 1:]
@@ -134,12 +150,13 @@ def read_folder(root):
             if name in LOCKFILES:
                 lockfiles.add(rel_folder.as_posix())
                 continue
-            if is_env_file(name):
-                env_files.append((path, rel))
-                continue
             ext = path.suffix.lower()
             kind = "js" if ext in JS else OTHER.get(ext)
-            if not kind or path.is_symlink():
+            env_file = is_env_file(name) and not kind
+            if not kind and not env_file:
+                continue
+            if not is_regular(path):
+                skipped.append(f"{rel} (not a regular file)")
                 continue
             try:
                 if path.stat().st_size > MAX_BYTES:
@@ -149,16 +166,25 @@ def read_folder(root):
             except OSError:
                 skipped.append(f"{rel} (could not be read)")
                 continue
-            sources.append(Source(path, rel, kind, raw, bundle_dir or ".min." in name or ext == ".map"))
+            if env_file and not EXAMPLE.search(name):
+                env_files.append((path, rel, raw))
+                continue
+            sources.append(Source(path, rel, kind or "text", raw, bundle_dir or ".min." in name or ext == ".map"))
     return sources, skipped, lockfiles, env_files
 
 
-def git_tracked(root):
-    """Names of tracked files, read from git's own index file. Runs no commands."""
+def git_tracked(repo):
+    """Names of tracked files, read from git's own index file. Runs no commands.
+
+    Returns None when the index can't be read with certainty.
+    """
+    index = repo / ".git" / "index"
+    if (repo / ".git").is_symlink() or not is_regular(index):
+        return None
     try:
-        data = (root / ".git" / "index").read_bytes()
+        data = index.read_bytes()
         magic, version, count = struct.unpack(">4sII", data[:12])
-        if magic != b"DIRC" or version not in (2, 3):
+        if magic != b"DIRC" or version not in (2, 3) or hashlib.sha1(data[:-20]).digest() != data[-20:]:
             return None
         names, pos = set(), 12
         for _ in range(count):
@@ -167,9 +193,20 @@ def git_tracked(root):
             end = data.index(b"\0", start)
             names.add(data[start:end].decode("utf-8", "replace"))
             pos += (end - pos + 8) // 8 * 8
-        return names
+        return None if data[pos:pos + 4] == b"link" else names  # "link" means part of the list is in another file
     except (OSError, struct.error, ValueError):
         return None
+
+
+def saved_in_git(path, cache):
+    """True, False, or None if we can't tell. Looks for the git folder here and in every parent folder."""
+    path = path.resolve()
+    for repo in path.parents:
+        if (repo / ".git").exists() or (repo / ".git").is_symlink():
+            if repo not in cache:
+                cache[repo] = git_tracked(repo)
+            return None if cache[repo] is None else path.relative_to(repo).as_posix() in cache[repo]
+    return False
 
 
 # ---------- Check 1: secrets ----------
@@ -184,22 +221,26 @@ SECRET_TYPES = [
     ("GitHub token", r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_\w{30,})"),
     ("Slack token", r"\bxox[abpr]-[\w-]{20,}"),
     ("Private key", r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----"),
-    ("Database address with a password", r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?)://[^\s:/@'\"]+:[^\s@'\"]{6,}@(?!localhost|127\.0\.0\.1)[\w.-]+"),
+    ("Database address with a password", r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?)://[^\s:/@'\"]{1,200}:[^\s@'\"]{6,300}@(?!localhost|127\.0\.0\.1)[\w.-]+"),
 ]
 PLACEHOLDER = re.compile(r"your[_-]?|x{4,}|\.\.\.|<|\$\{|example|changeme|replace|placeholder|password@", re.I)
 PUBLIC_SECRET_NAME = re.compile(
     r"\b(?:NEXT_PUBLIC|VITE|EXPO_PUBLIC|REACT_APP|NUXT_PUBLIC|GATSBY|PUBLIC)_"
-    r"(?:\w*(?:SECRET|SERVICE_ROLE|PRIVATE_KEY|DATABASE_URL)\w*|(?:\w+_)?PASSWORD"
-    r"|(?:\w+_)?(?:OPENAI|ANTHROPIC|GEMINI|MISTRAL|GROQ|OPENROUTER|RESEND|SENDGRID|TWILIO)_\w*(?:KEY|TOKEN))\b")
+    r"(?:\w{0,60}(?:SECRET|SERVICE_ROLE|PRIVATE_KEY|DATABASE_URL)\w{0,60}|(?:\w{1,60}_)?PASSWORD"
+    r"|(?:\w{1,60}_)?(?:OPENAI|ANTHROPIC|GEMINI|MISTRAL|GROQ|OPENROUTER|RESEND|SENDGRID|TWILIO)_\w{0,60}(?:KEY|TOKEN))\b")
 
 
 def find_secrets(src):
+    where = " in files sent to visitors" if src.bundle else " in the code"
     for label, pattern in SECRET_TYPES:
+        on_line = {}  # line number: (position, the different keys there)
         for m in re.finditer(pattern, src.raw):
             if not PLACEHOLDER.search(m.group()):
-                where = " in files sent to visitors" if src.bundle else " in the code"
-                yield src.finding(1, m.start(), f"{label}{where}. Move it to the server and replace the key")
-    for m in re.finditer(r"\beyJ[\w-]{10,}\.(eyJ[\w-]{10,})\.[\w-]{10,}", src.raw):
+                on_line.setdefault(src.line(m.start()), (m.start(), set()))[1].add(m.group())
+        for pos, keys in on_line.values():
+            several = f" ({len(keys)} different keys on this line)" if len(keys) > 1 else ""
+            yield src.finding(1, pos, f"{label}{where}{several}. Move it to the server and replace the key")
+    for m in re.finditer(r"\beyJ[\w-]{10,300}\.(eyJ[\w-]{10,})\.[\w-]{10,}", src.raw):
         try:
             body = base64.urlsafe_b64decode(m.group(1) + "=" * (-len(m.group(1)) % 4))
             role = json.loads(body).get("role")
@@ -221,18 +262,18 @@ def find_secrets(src):
         yield src.finding(1, m.start(), "AI client runs in the browser, so visitors can see its key")
 
 
-def find_env_problems(root, env_files):
-    tracked = git_tracked(root)
-    for path, rel in env_files:
-        if tracked and rel in tracked:
+def find_env_problems(env_files, notes):
+    cache = {}
+    for path, rel, raw in env_files:
+        tracked = saved_in_git(path, cache)
+        if tracked:
             yield Finding("stop", 1, rel, 1, "This settings file is saved in git. Remove it and replace every key in it")
-        try:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            continue
-        for number, line in enumerate(lines, 1):
-            name = line.split("=", 1)[0].replace("export ", "").strip()  # values are thrown away here
-            if PUBLIC_SECRET_NAME.fullmatch(name):
+        elif tracked is None:
+            notes.append(f"couldn't check if {rel} is saved in git. Run: git ls-files")
+        for number, line in enumerate(raw.splitlines(), 1):
+            name, equals, _ = line.partition("=")  # the value is thrown away here
+            name = name.strip().removeprefix("export ").strip()
+            if equals and PUBLIC_SECRET_NAME.fullmatch(name):
                 yield Finding("stop", 1, rel, number, f"{name} is copied into the browser. Rename it and replace the key")
 
 
@@ -269,18 +310,28 @@ def find_sql(sources, uses_supabase):
                     yield s.finding(7, m.start(2) + row.start(), "Public file bucket. Fine for logos, not for customer files")
 
 
+OPEN_RULE = "Rule is open to everyone, now or until a date. Fine only if this is meant to be public"
+
+
+def is_open(rule):
+    """True if any 'or' part of a Firebase rule lets everyone in, always or until a date (test mode)."""
+    parts = (part.strip(" ()") for part in rule.split("||"))
+    return any(re.fullmatch(r"true|(?:request\.time|now)\s*<=?[^&]*", part) for part in parts)
+
+
 def find_firebase(src):
     if src.kind == "rules":
         for m in re.finditer(r"allow\s+[\w,\s]+(?::\s*if\s+([^;]+))?;", src.code):
             rule = re.sub(r"\s+", " ", m.group(1) or "true").strip()
             check = 7 if "firebase.storage" in src.code else 2
-            if rule == "true":
-                yield src.finding(check, m.start(), "Rule is open to everyone. Fine only if this is meant to be public")
+            if is_open(rule):
+                yield src.finding(check, m.start(), OPEN_RULE)
             elif re.fullmatch(r"request\.auth(?:\.uid)? != null", rule):
                 yield src.finding(check, m.start(), "Any signed-in user passes this rule. Add an owner check", "week")
     if src.kind == "json" and src.rel.endswith("rules.json"):
-        for m in re.finditer(r"\"\.(?:read|write)\"\s*:\s*\"?true\b", src.code):
-            yield src.finding(2, m.start(), "Rule is open to everyone. Fine only if this is meant to be public")
+        for m in re.finditer(r"\"\.(?:read|write)\"\s*:\s*(?:\"([^\"\n]*)\"|(true\b))", src.code):
+            if is_open(m.group(1) or m.group(2) or ""):
+                yield src.finding(2, m.start(), OPEN_RULE)
 
 
 # ---------- Checks 3, 4, 6, 10 and 11: one server endpoint at a time ----------
@@ -296,7 +347,12 @@ FROM_REQUEST = re.compile(r"\bparams\b|searchParams|\breq\.(?:query|body)|\bbody
 SIGNATURE = re.compile(r"(?i)constructEvent|construct_event|parseEventNotification|parse_event_notification|createHmac|timingSafeEqual|compare_digest|hmac\.new|\bverify\w*\(|\.verify\(|validateRequest|new Webhook\(|validate\w*signature")
 LIMIT = re.compile(r"(?i)rate_?-?limit|limiter|throttle|slowapi|quota|too many|\b429\b|arcjet")
 AI_CALL = re.compile(r"(?:completions|responses|messages)\.(?:create|stream|parse)\(|\b(?:generateText|streamText|generateObject|streamObject|generateContent)\(")
-OPEN_BY_DESIGN = re.compile(r"(?i)log-?in|sign-?(?:in|up)|register|/auth/|webhook|contact|newsletter|subscribe|health|forgot|reset|callback")
+# Addresses that work without a login on purpose. The last part of the address must match in full.
+OPEN_NAMES = (r"(?:log-?(?:in|out)|sign-?(?:in|up|out)|register|contact(?:-us|-form)?|newsletter|(?:un)?subscribe"
+              r"|health(?:z|-?check)?|forgot-password|reset-password|password-reset|callback)")
+OPEN_ADDRESS = re.compile(rf"(?i)/(?:{OPEN_NAMES}|auth/\[\.\.\.\w+\]|auth/callback/[^/]+)/?$")
+OPEN_ACTION = re.compile(r"(?i)(?:log_?(?:in|out)|sign_?(?:in|up|out)|register|(?:send|submit)_?contact|subscribe"
+                         r"|(?:forgot|reset)_?password)(?:_?(?:user|form|action|with_?\w+))?$")
 
 ENDPOINTS = {
     "route": re.compile(r"export\s+(?:async\s+)?(?:function|const)\s+(?:GET|POST|PUT|PATCH|DELETE)\b"),
@@ -309,7 +365,7 @@ ENDPOINTS = {
 
 
 def endpoints(src):
-    """Yield (position, address, body) for each server endpoint we recognize."""
+    """Yield (position, address, body, open by design) for each server endpoint we recognize."""
     path = "/" + src.rel
     if src.kind == "py":
         style = "python"
@@ -331,14 +387,30 @@ def endpoints(src):
         address = m.group() if style in ("express", "python", "action") else path
         body = src.code[m.start():end]
         shared = re.search(r"\b(?:app|router)\.use\([^\n]*(?i:auth|requireUser|session)", src.code[:m.start()])
-        yield m.start(), address, ("requireUser\n" if shared else "") + body
+        yield m.start(), address, ("requireUser\n" if shared else "") + body, open_by_design(style, m.group(), path, body)
+
+
+def open_by_design(style, header, path, body):
+    """Is this a login, contact form or similar? Never for an endpoint that can delete or replace."""
+    methods = body if style in ("page", "edge") else header
+    if re.search(r"(?i)\b(?:delete|put|patch)\b", methods):
+        return False
+    if style == "action":
+        return bool(OPEN_ACTION.match(header.split()[-1]))
+    if style in ("express", "python"):
+        quoted = re.search(r"['\"`]([^'\"`]*)", header)
+        path = quoted.group(1) if quoted else ""
+    path = re.sub(r"(?:/(?:route|index))?\.[cm]?[jt]sx?$", "", path)
+    return bool(OPEN_ADDRESS.search(path))
 
 
 def find_endpoint_problems(src):
-    for pos, address, body in endpoints(src):
-        is_webhook = re.search(r"(?i)webhook", address)
+    for pos, address, body, is_open_address in endpoints(src):
+        changes = re.search(r"(?i)\b(?:delete|put|patch)\b", src.code[pos:pos + 60].split("(")[0])
+        is_webhook = re.search(r"(?i)webhook", address) and not changes
         is_admin = re.search(r"(?i)\badmin", address)
         signed_in = LOGIN.search(body)
+        open_ai = AI_CALL.search(body) and not LIMIT.search(body)  # reported below as check 11
         if is_webhook:
             if not SIGNATURE.search(body) and not SIGNATURE.search(src.code):
                 yield src.finding(6, pos, "Webhook with no signature check that we can see")
@@ -348,11 +420,11 @@ def find_endpoint_problems(src):
                 yield src.finding(4, pos, "Admin endpoint with no login or role check that we can see")
             elif not ADMIN.search(body):
                 yield src.finding(4, pos, "Admin endpoint checks for a login, but not for an admin role")
-        elif WRITES.search(body) and not signed_in and not AI_CALL.search(body) and not OPEN_BY_DESIGN.search(address):
+        elif WRITES.search(body) and not signed_in and not open_ai and not is_open_address:
             yield src.finding(4, pos, "Endpoint changes data with no login check that we can see")
         if not is_admin and BY_ID.search(body) and FROM_REQUEST.search(body) and not OWNER.search(body):
             yield src.finding(3, pos, "Record opened by id with no owner check that we can see")
-        if AI_CALL.search(body) and not LIMIT.search(body):
+        if open_ai:
             if signed_in:
                 yield src.finding(11, pos, "AI endpoint with no usage limit that we can see")
             else:
@@ -386,12 +458,10 @@ PATTERNS = [
     (5, "js", r"user_metadata\??\.(?:role|is_?admin)\b", None, "Role read from user_metadata, which users can edit", None),
     (7, "js", r"createBucket\([^)]{0,200}public\s*:\s*true", None, "Public file bucket. Fine for logos, not for customer files", None),
     (7, "js", r"ACL\s*:\s*['\"]public-read", None, "File uploaded as public. Fine for logos, not for customer files", None),
-    (8, "js", r"(?<![\w$])`\s*(?i:select\s[^`]*\bfrom|insert\s+into|update\s[^`]*\bset|delete\s+from)\b[^`]*\$\{", None, "Value pasted into SQL. Send it as a separate parameter", None),
-    (8, "js", r"['\"]\s*(?i:select\s[^'\"\n]*\bfrom|insert\s+into|update\s[^'\"\n]*\bset|delete\s+from)\b[^\n]*['\"]\s*\+\s*\w", None, "Value pasted into SQL. Send it as a separate parameter", None),
     (8, "js", r"(?<![.\w])(?:exec|execSync)\(\s*(?:`[^`]*\$\{|['\"][^'\"\n]*['\"]\s*\+)", None, "Value pasted into a shell command. Use execFile with a list", None),
     (8, "js", r"(?<![.\w])eval\(\s*(?!['\"])|new\s+Function\(", None, "Text run as code", None),
-    (8, "py", r"\bf['\"]{1,3}\s*(?i:select\s|insert\s+into|update\s+\w+\s+set|delete\s+from)[^\n]*\{", None, "Value pasted into SQL. Send it as a separate parameter", None),
-    (8, "py", r"execute\(\s*['\"][^\n]*['\"]\s*(?:%|\+|\.format\()", None, "Value pasted into SQL. Send it as a separate parameter", None),
+    (8, "py", r"\bf['\"]{1,3}\s*(?i:select\s|insert\s+into|update\s+\w+\s+set|delete\s+from)[^\n]{0,2000}\{", None, "Value pasted into SQL. Send it as a separate parameter", None),
+    (8, "py", r"execute\(\s*['\"][^\n]{0,2000}['\"]\s*(?:%|\+|\.format\()", None, "Value pasted into SQL. Send it as a separate parameter", None),
     (8, "py", r"(?:subprocess\.\w+|os\.system|os\.popen)\(\s*f['\"]", None, "Value pasted into a shell command. Pass a list instead", None),
     (8, "py", r"(?<![.\w])(?:eval|exec)\(\s*(?!['\"])", None, "Text run as code", None),
     (9, "js", r"dangerouslySetInnerHTML\s*=\s*\{\{\s*__html\s*:(?!\s*['\"])", r"(?i)sanitiz|purify|JSON\.stringify", "Text shown as raw HTML with no cleaning that we can see", None),
@@ -402,13 +472,32 @@ PATTERNS = [
     (13, "js", r"(?:createHash\(\s*['\"](?:md5|sha1|sha256)['\"]\s*\)\.update\([^)\n]*(?i:passw))", None, "Fast hash used for a password. Use Argon2id, scrypt or bcrypt", "stop"),
     (13, "py", r"hashlib\.(?:md5|sha1|sha256)\([^)\n]*(?i:passw)", None, "Fast hash used for a password. Use Argon2id, scrypt or bcrypt", "stop"),
     (13, "js", r"(?:\.cookie|cookies?(?:\(\))?\)?\.set|cookieStore\.set)\(\s*['\"][^'\"]*(?i:session|token|auth)", r"(?i)httpOnly\s*:\s*true", "Login cookie without httpOnly: true", None),
-    (14, "py", r"\bDEBUG\s*=\s*True\b|\brun\([^)\n]*debug\s*=\s*True", None, "Debug mode is on", None),
+    (14, "py", r"\bDEBUG\s*=\s*True\b|\brun\([^)\n]{0,300}debug\s*=\s*True", None, "Debug mode is on", None),
     (14, "js", r"productionBrowserSourceMaps\s*:\s*true", None, "Your original source code is published to visitors", None),
     (14, "js", r"(?:\.json|\.send|Response\.json|new Response)\([^;\n]{0,120}\.stack\b", None, "Error details are sent to visitors", None),
     (16, "js", r"\bcors\(\s*\{[^}]*origin\s*:\s*(?:true|['\"]\*['\"])[^}]*credentials\s*:\s*true", None, "Any website can make requests as your signed-in users", None),
     (16, "js", r"(?i:access-control-allow-origin)['\"]\s*[,:]\s*(?:req|request)\.headers|(?i:access-control-allow-origin)['\"]\s*[,:]\s*origin\b", r"(?i)allowed|allowlist", "Any website's address is accepted. Use a fixed list", None),
     (16, "py", r"allow_origins\s*=\s*\[\s*['\"]\*['\"]\s*\][^)]*allow_credentials\s*=\s*True", None, "Any website can make requests as your signed-in users", None),
 ]
+
+
+SQL_START = re.compile(r"(?i)(?<![\w$])([`'\"])\s{0,200}(select|insert|update|delete)\s")
+SQL_SECOND = {"select": "from", "insert": "into", "update": "set", "delete": "from"}
+
+
+def find_js_sql(src):
+    """Check 8: SQL text with a value pasted in, by ${...} or +. Reads each string once."""
+    for m in SQL_START.finditer(src.code):
+        quote = m.group(1)
+        end = src.code.find(quote, m.end())
+        text = src.code[m.end() - 1:end if end >= 0 else len(src.code)]
+        second = re.search(rf"(?i)\b{SQL_SECOND[m.group(2).lower()]}\b", text)
+        if not second or end < 0 or (quote != "`" and "\n" in text):
+            continue
+        # Step over more plain strings: 'select ...' + ' where id = ' + id
+        after = re.compile(r"(?:\s{0,50}\+\s{0,50}(?:'[^'\n]*'|\"[^\"\n]*\"))*\s{0,50}\+\s{0,50}[\w$(]")
+        if (quote == "`" and "${" in text[second.end():]) or after.match(src.code, end + 1):
+            yield src.finding(8, m.start(), "Value pasted into SQL. Send it as a separate parameter")
 
 
 def same_statement(code, m):
@@ -421,6 +510,8 @@ def find_patterns(src):
             for m in re.finditer(pattern, src.code):
                 if not (unless and re.search(unless, same_statement(src.code, m))):
                     yield src.finding(check, m.start(), message, level)
+    if src.kind == "js":
+        yield from find_js_sql(src)
     if src.kind in ("js", "py"):
         for m in re.finditer(r"\b(?:console\.\w+|logger\.\w+|logging\.\w+|print)\(([^\n]*)", src.code):
             values = re.sub(r"'[^'\n]*'|\"[^\"\n]*\"", "", m.group(1))
@@ -430,11 +521,11 @@ def find_patterns(src):
 
 def find_open_fetch(src):
     """Check 12: an address from the request is fetched by the server."""
-    for pos, _, body in endpoints(src):
+    for pos, _, body, _ in endpoints(src):
         if re.search(r"(?i)allowed|allowlist", body):
             continue
         source = r"(?:searchParams\.get\(|req\.(?:query|body)\.|body\.|request\.(?:args|form|json))"
-        names = set(re.findall(r"(?:(?:const|let|var)\s+)?(\w+)\s*=\s*[^\n;]*" + source, body))
+        names = set(re.findall(r"\b(\w+)\s*=\s*[^\n;]{0,300}?" + source, body))
         for m in re.finditer(r"\b(?:fetch|axios(?:\.get)?|requests\.(?:get|post)|urlopen)\(\s*(?:new URL\()?([\w.]+)", body):
             if m.group(1) in names or re.match(r"(?:req\.(?:query|body)|body)\.", m.group(1)):
                 offset = m.start() - (len("requireUser\n") if body.startswith("requireUser\n") else 0)
@@ -488,7 +579,8 @@ def scan(root):
     root = Path(root)
     sources, skipped, lockfiles, env_files = read_folder(root)
     uses_supabase = any("/supabase/" in "/" + s.rel or "@supabase/" in s.raw for s in sources if not s.bundle)
-    findings = list(find_env_problems(root, env_files))
+    notes = []
+    findings = list(find_env_problems(env_files, notes))
     for s in sources:
         findings += find_secrets(s)
         if not s.bundle:
@@ -497,11 +589,11 @@ def scan(root):
     own = [s for s in sources if not s.bundle]
     findings += find_sql(own, uses_supabase)
     findings += find_project_problems(own, lockfiles)
-    unique = {(f.check, f.file, f.line): f for f in reversed(findings)}.values()
+    unique = {(f.check, f.file, f.line, f.what): f for f in reversed(findings)}.values()
     kept, accepted = drop_accepted(unique, sources)
     order = list(LEVELS)
     kept.sort(key=lambda f: (order.index(f.level), f.check, f.file, f.line))
-    return {"files": len(sources) + len(env_files), "skipped": skipped, "accepted": accepted, "findings": kept}
+    return {"files": len(sources) + len(env_files), "skipped": sorted(skipped), "notes": notes, "accepted": accepted, "findings": kept}
 
 
 def printable(text):
@@ -525,7 +617,7 @@ def report(result):
         print(f"Not read: {', '.join(printable(s) for s in result['skipped'])}")
     print("\nA match means look at this, not that anything has gone wrong. No match is not proof of safety.")
     print("Not checked:")
-    for item in NOT_CHECKED:
+    for item in [printable(n) for n in result["notes"]] + NOT_CHECKED:
         print(f"  - {item}")
     print("The numbers match CHECKLIST.md, which has the fixes.")
 
