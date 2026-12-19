@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -19,9 +20,10 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+REPO = HERE.parent
 sys.path[:0] = [str(HERE), str(HERE.parent)]
 import scan  # noqa: E402
-from score import score  # noqa: E402
+from score import score, score_skill_run  # noqa: E402
 
 BODY = "a1B2c3D4e5F6g7H8i9J0k1L2m3N4"
 KEYS = {
@@ -90,6 +92,41 @@ class Scores(unittest.TestCase):
 
     def test_second_set(self):
         self.check("Second set", 17, 30, 11, 0)
+
+
+    def test_saved_skill_run(self):
+        matched, missed, extra = score_skill_run()
+        self.assertEqual((len(matched), len(missed), len(extra)), (39, 2, 2))
+
+
+class SkillInstall(unittest.TestCase):
+    """Install the skill into a project as the README says, then run the installed copy."""
+
+    def install(self, root, folder):
+        target = root / folder
+        shutil.copytree(REPO / "skills/ai-app-security-audit", target)
+        for name in ("scan.py", "CHECKLIST.md"):
+            shutil.copy(REPO / name, target)
+        done = subprocess.run([sys.executable, str(target / "scan.py"), str(root), "--json"], capture_output=True, text=True)
+        return json.loads(done.stdout)
+
+    def test_installed_scanner_does_not_report_or_count_itself(self):
+        for folder in (".claude/skills/ai-app-security-audit", "tools/ai-app-security-audit"):
+            with self.subTest(folder=folder), project({}) as root:
+                shutil.copytree(REPO / "sample-app", root, dirs_exist_ok=True)
+                before = scan.scan(root)
+                after = self.install(root, folder)
+                self.assertEqual(after["findings"], [f._asdict() for f in before["findings"]])
+                self.assertEqual(after["files"], before["files"])
+                self.assertEqual(len(after["skipped"]), 1)
+
+    def test_scanner_copied_into_the_app_skips_only_itself(self):
+        with project({"src/a.js": "eval(x)"}) as root:
+            shutil.copy(REPO / "scan.py", root / "src")
+            done = subprocess.run([sys.executable, str(root / "src/scan.py"), str(root), "--json"], capture_output=True, text=True)
+        result = json.loads(done.stdout)
+        self.assertEqual([f["file"] for f in result["findings"]], ["src/a.js"])
+        self.assertEqual(result["skipped"], ["src/scan.py (this scanner)"])
 
 
 class Secrets(unittest.TestCase):
@@ -257,13 +294,37 @@ class Behavior(unittest.TestCase):
 
     def test_long_lines_are_not_slow(self):
         pieces = ["'select a from ", "`select a from ", "\"update a set ", "f'select ", "execute('", "run(", "a=", "a" * 40,
-                  "postgres://a:", "eyJaaaaaaaaaaaa-", "VITE_OPENAI_", "console.log(", " ", "'a' + ", "cors({ origin: true", "fetch("]
-        for name in ("app/api/x/route.ts", "a.py", "a.sql"):
+                  "postgres://a:", "eyJaaaaaaaaaaaa-", "VITE_OPENAI_", "console.log(", " ", "'a' + ", "cors({ origin: true, ", "fetch(", "app.use(",
+                  "allow_origins=['*'], ", "create policy ", "create view a ", "insert into storage.buckets (a) values ",
+                  "allow read, ", "allow read: if "]
+        for name in ("app/api/x/route.ts", "a.py", "a.sql", "a.rules"):
             for piece in pieces:
                 with self.subTest(name=name, piece=piece):
                     start = time.perf_counter()
                     run({name: "export async function GET() {" + piece * (120_000 // len(piece))})
                     self.assertLess(time.perf_counter() - start, 2)
+
+    def test_thousands_of_endpoints_are_not_slow(self):
+        for line in ("app.post('/a', f);\n", "app.post('/webhook', f);\n", "app.post('/login', f);\n"):
+            with self.subTest(line=line):
+                start = time.perf_counter()
+                run({"a.js": "const a = 1;\n" * 20_000 + line * 8_000})
+                self.assertLess(time.perf_counter() - start, 2)
+
+    def test_login_for_all_routes_counts_only_after_it_is_set(self):
+        route, login = "app.post('/a', () => db.a.delete({}));\n", "app.use(requireAuth);\n"
+        self.assertIn(4, checks({"a.js": route + login}))
+        self.assertNotIn(4, checks({"a.js": login + route}))
+
+    def test_json_escape_that_does_nothing(self):
+        line = "<script dangerouslySetInnerHTML={{ __html: JSON.stringify(d).replace(/</g, '%su003c') }} />"
+        self.assertIn(9, checks({"a.tsx": line % "\\"}))
+        self.assertNotIn(9, checks({"a.tsx": line % "\\\\"}))
+
+    def test_policy_named_only_in_notes_does_not_count(self):
+        config = {"next.config.js": "module.exports = {}"}
+        self.assertIn(19, checks({**config, "NOTES.md": "Add a Content-Security-Policy"}))
+        self.assertNotIn(19, checks({**config, "server.js": "res.setHeader('Content-Security-Policy', p)"}))
 
     def test_rls_turned_on_in_another_file(self):
         table = {"supabase/1.sql": "create table public.notes (id int);"}

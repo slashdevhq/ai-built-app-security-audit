@@ -368,20 +368,36 @@ try {
 
 **Fix:** turn on automatic backups, keep one copy with a different provider, and put a restore test in the calendar. Give AI coding tools a test database, not the live one.
 
-To make your own copy of a Supabase project, link it once, then run all three commands:
+**To make your own copy of a Supabase project,** use the commands from Supabase's guide. You need the Supabase CLI, Docker Desktop and `psql`. Click **Connect** in the dashboard to get the connection string. Use the direct one, or the Session pooler one if your network doesn't support IPv6. Put it where you see `[CONNECTION_STRING]`, inside double quotes.
 
 ```bash
-supabase link
-supabase db dump --remote -f roles.sql --role-only
-supabase db dump --remote -f schema.sql
-supabase db dump --remote -f data.sql --use-copy --data-only
+supabase db dump --remote=[CONNECTION_STRING] -f roles.sql --role-only
+supabase db dump --remote=[CONNECTION_STRING] -f schema.sql
+supabase db dump --remote=[CONNECTION_STRING] -f data.sql --use-copy --data-only -x "storage.buckets_vectors" -x "storage.vector_indexes"
 ```
 
-**You need all three files.** On its own, `supabase db dump` saves the table structure with none of your data, and without `--remote` it copies the database on your own computer, not the live one. Older versions of the tool use `--linked` instead of `--remote`.
+**You need all three files.** The second command saves the table structure with none of your data. Keep both `-x` parts, because they leave out two Storage tables that Supabase's guide excludes. Without `--remote`, the tool copies the database on your own computer, not the live one.
 
-**Then test it.** Restore into a new, empty project, using the order in Supabase's guide: roles, schema, data. Compare the number of rows, and check that a test user can sign in. Until you've done that, you don't know that you have a backup. Settings, Edge Functions, API keys and uploaded files need copying separately.
+**Then test it.** Create a new, empty project. If the old one used database webhooks or extra extensions, turn those on first. Then restore, using the **new** project's connection string:
 
-**Watch out:** Supabase says its database backups don't include the files in Storage. It backs up Pro, Team and Enterprise projects daily, and tells Free plan users to export their data regularly. Treat the dump like customer data.
+```bash
+psql \
+  --single-transaction \
+  --variable ON_ERROR_STOP=1 \
+  --file roles.sql \
+  --file schema.sql \
+  --command 'SET session_replication_role = replica' \
+  --file data.sql \
+  --dbname [CONNECTION_STRING]
+```
+
+If one step fails, nothing is restored, so you never get half a database. The `session_replication_role` line turns triggers off while the data loads. Compare the number of rows, and check that a test user can sign in. Until you've done that, you don't know that you have a backup.
+
+**The encryption key isn't in these files.** If you use Supabase Vault or pgsodium, the backup holds only the encrypted values, and a new project can't read them until you copy the old project's root key across. Get that key before you pause or delete the old project, and store it like a password, away from the backup. Supabase's guide has the steps.
+
+Uploaded files, Edge Functions, API keys, and sign-in and Realtime settings need copying separately.
+
+**Watch out:** Supabase says its database backups don't include the files in Storage. It backs up Pro, Team and Enterprise projects daily, and tells Free plan users to export their data regularly. Treat the dump like customer data, and the connection string like a password, because it contains one.
 
 **Scanner:** can't check this.
 
@@ -416,13 +432,18 @@ npm ci --ignore-scripts
 npm audit
 ```
 
-`npm ci` needs a lockfile, and stops if it doesn't match `package.json`. If a package stops working without its install script, run `npm rebuild <package>` for that one only.
+`npm ci` needs a lockfile, and stops if it doesn't match `package.json`.
+
+**If a package needs its install script,** allow that one only. How depends on your npm version, which `npm --version` shows:
+
+- **npm 11 or older:** run `npm rebuild <package>`.
+- **npm 12:** it blocks the install scripts of packages unless you approve them. Run `npm approve-scripts --allow-scripts-pending` to see which ones are waiting. Then run `npm approve-scripts <package>`, which saves your choice in `package.json` for the version you have now, and `npm rebuild <package>`. After that, use `npm ci` without `--ignore-scripts`, because that option overrides your approvals.
 
 Then turn on Dependabot alerts if your code is on GitHub. Update the packages with serious findings first.
 
 **Scanner:** sees missing lockfiles and loose versions. It doesn't look up known flaws, because it never goes online.
 
-**Sources:** [npm ci](https://docs.npmjs.com/cli/v11/commands/npm-ci/), [npm audit](https://docs.npmjs.com/cli/v11/commands/npm-audit/), [npm rebuild](https://docs.npmjs.com/cli/v11/commands/npm-rebuild/), [OWASP npm security](https://cheatsheetseries.owasp.org/cheatsheets/NPM_Security_Cheat_Sheet.html), [GitHub Dependabot alerts](https://docs.github.com/en/code-security/concepts/supply-chain-security/dependabot-alerts)
+**Sources:** [npm ci](https://docs.npmjs.com/cli/v11/commands/npm-ci/), [npm audit](https://docs.npmjs.com/cli/v11/commands/npm-audit/), [npm rebuild](https://docs.npmjs.com/cli/v11/commands/npm-rebuild/), [npm approve-scripts](https://docs.npmjs.com/cli/v12/commands/npm-approve-scripts/), [OWASP npm security](https://cheatsheetseries.owasp.org/cheatsheets/NPM_Security_Cheat_Sheet.html), [GitHub Dependabot alerts](https://docs.github.com/en/code-security/concepts/supply-chain-security/dependabot-alerts)
 
 ---
 
@@ -471,7 +492,7 @@ module.exports = {
 
 **Report-only protects nothing yet.** It lists what it would have blocked in the browser's Console tab. To collect those reports from real visitors, add a `report-to` address. Expect a long list at first, because Next.js uses inline scripts. Its guide shows how to allow them with a nonce, a one-time code. When the list is clean, rename the header to `Content-Security-Policy`. That is when it starts to work.
 
-**Scanner:** tells you if it finds no policy in a Next.js project. Your host may add one.
+**Scanner:** tells you if it finds no active policy in a Next.js project. A report-only one doesn't count. Your host may add one.
 
 **Sources:** [MDN report-only](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Content-Security-Policy-Report-Only), [MDN Content-Security-Policy](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Content-Security-Policy), [Next.js CSP](https://nextjs.org/docs/app/guides/content-security-policy)
 

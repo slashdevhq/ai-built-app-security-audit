@@ -26,6 +26,10 @@ python3 "${CLAUDE_SKILL_DIR}/scan.py" <folder>
 
 Exit code 1 means something needs a look before launch. Exit code 2 means it couldn't run. If `scan.py` is missing, tell the user to copy it into this skill's folder, then go on to step 3.
 
+The numbers in the results are the checks in `CHECKLIST.md`, in this skill's folder: `${CLAUDE_SKILL_DIR}/CHECKLIST.md`. Read a check there before you suggest its fix. If the file is missing, use https://github.com/slashdevhq/ai-built-app-security-audit/blob/main/CHECKLIST.md as the link for the user, and say that you worked without it.
+
+The scanner skips `.claude/skills` and its own folder. Don't report on them either.
+
 ## Step 2: judge each result
 
 Open the file at each line and read enough code around it. Mark the result as one of:
@@ -48,9 +52,18 @@ List every endpoint, server action, database table, storage bucket and AI tool. 
 6. **Values built in steps:** follow user text into SQL, commands, file paths, fetched addresses and HTML across functions.
 7. **Other ways in:** old endpoints, test pages, scheduled jobs, exports, invite links and password reset.
 
+## Count and sort the same way every time
+
+- **Two lines, one cause:** report one result if one fix solves both, and list every line in it. If each line needs its own fix, report two. For example, a secret key with a public name and the setting that lets a browser use it are two results: renaming the key doesn't remove the setting.
+- **Two checks fit:** use the check for the missing protection, not for how it was missed. An admin action that trusts a header is check 4, not 5. If both still fit, use the one in the more serious group, then the lower number. Name the other check in the text.
+- **Which line to cite:** the line you would change. For a missing check, cite the line where the endpoint, action or rule starts. For a missing setting or file, cite line 1 of the file where it belongs.
+- **A helper file is missing:** if the code calls a check you can't open, mark the result unsure and name the file. Don't assume that it works, and don't call it real.
+- **Unsure results:** keep them out of the headline number. Give their count right after it, such as "4 things to fix before launch, and 2 to check".
+- **The scanner and the table disagree on the group:** the groups in step 4 win, because you have read the code and the scanner hasn't. Say why you moved it. Two cases always move up to "stop launch": an AI endpoint that works without a login, and passwords stored without a proper password hash.
+
 ## Step 4: report
 
-Start with one sentence: how many things must be fixed before launch. Then one table, most serious first:
+Start with one sentence: how many real results are in "stop launch", then how many are unsure. Then one table, most serious first:
 
 | Group | What | Where | What could happen | Fix | How sure |
 |---|---|---|---|---|---|

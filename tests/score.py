@@ -43,6 +43,14 @@ def score(name):
     }
 
 
+def score_skill_run():
+    """Compare one saved run of the Claude Code skill with the sample app's answers."""
+    planted = score("Sample app")["planted"]
+    run = json.loads((HERE / "skill-run.json").read_text())["findings"]
+    found = {(f["check"], f["file"], f["line"]) for f in run}
+    return [k for k in planted if k in found], [k for k in planted if k not in found], sorted(found - set(planted))
+
+
 def main():
     for name in SETS:
         s = score(name)
@@ -58,6 +66,15 @@ def main():
         for check, file, line in s["false_alarms"]:
             print(f"  [{check}] {file}:{line}  {s['safe'].get((file, line), 'not on the safe list')}")
         print()
+    matched, missed, extra = score_skill_run()
+    print("== Claude Code skill, one saved run on the sample app ==")
+    print(f"Same check and line as our answers: {len(matched)} of {len(matched) + len(missed)}")
+    print("Not matched:")
+    for check, file, line in missed:
+        print(f"  [{check}] {file}:{line}")
+    print("Reported, but not in our answers:")
+    for check, file, line in extra:
+        print(f"  [{check}] {file}:{line}")
 
 
 if __name__ == "__main__":

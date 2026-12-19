@@ -70,7 +70,14 @@ class Source:
     def __init__(self, path, rel, kind, raw, bundle=False):
         self.path, self.rel, self.kind, self.raw, self.bundle = path, rel, kind, raw, bundle
         self.code = blank_comments(raw, kind)
+        self.found = {}
         self.newlines = [m.start() for m in re.finditer("\n", raw)]
+
+    def has(self, pattern):
+        """Does the whole file match? Looks once, then remembers."""
+        if pattern not in self.found:
+            self.found[pattern] = bool(pattern.search(self.code))
+        return self.found[pattern]
 
     def line(self, pos):
         return bisect.bisect_left(self.newlines, pos) + 1
@@ -133,12 +140,25 @@ def is_regular(path):
         return False
 
 
+THIS_FILE = Path(__file__).resolve()
+
+
+def is_tool_folder(path):
+    """Skills are instructions for Claude, not part of the app. This scanner may be installed as one."""
+    if path.name == "skills" and path.parent.name == ".claude":
+        return True
+    return (path / "SKILL.md").is_file() and path.resolve() == THIS_FILE.parent
+
+
 def read_folder(root):
     sources, skipped, lockfiles, env_files = [], [], set(), []
     for folder, dirs, files in os.walk(root):
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
         rel_folder = Path(folder).relative_to(root)
         skipped += [f"{(rel_folder / d).as_posix()} (not a regular file)" for d in dirs if (Path(folder) / d).is_symlink()]
+        tools = [d for d in dirs if is_tool_folder(Path(folder) / d)]
+        skipped += [f"{(rel_folder / d).as_posix()} (Claude skills, not your app)" for d in tools]
+        dirs[:] = [d for d in dirs if d not in tools]
         parts = rel_folder.parts
         if ".next" in parts:  # only the part that is sent to visitors
             here = parts[parts.index(".next") + 1:]
@@ -157,6 +177,9 @@ def read_folder(root):
                 continue
             if not is_regular(path):
                 skipped.append(f"{rel} (not a regular file)")
+                continue
+            if path.resolve() == THIS_FILE:
+                skipped.append(f"{rel} (this scanner)")
                 continue
             try:
                 if path.stat().st_size > MAX_BYTES:
@@ -297,12 +320,12 @@ def find_sql(sources, uses_supabase):
                 name = table_name(m.group(1))
                 if "." not in name and not re.search(r"(?i)security_invoker\s*=\s*(?:true|on)", m.group(2)):
                     yield s.finding(2, m.start(), f"View '{name}' may skip the rules on its tables. Set security_invoker", "week")
-        for m in re.finditer(r"(?i)create\s+policy\b[^;]+;", s.code):
+        for m in re.finditer(r"(?i)create\s+policy\b[^;]{1,5000};", s.code):
             if re.search(r"(?i)(?:using|with\s+check)\s*\(\s*\(?\s*true\s*\)?\s*\)", m.group()) and not re.search(r"(?i)\bto\s+service_role\b", m.group()):
                 yield s.finding(2, m.start(), "Policy allows every row. Fine only if this data is meant to be public")
             if re.search(r"user_metadata|raw_user_meta_data", m.group()):
                 yield s.finding(5, m.start(), "Policy trusts user_metadata, which users can edit. Use app_metadata or a table")
-        for m in re.finditer(r"(?i)insert\s+into\s+storage\.buckets\s*\(([^)]*)\)\s*values([^;]+)", s.code):
+        for m in re.finditer(r"(?i)insert\s+into\s+storage\.buckets\s*\(([^)]{0,500})\)\s*values([^;]{1,5000})", s.code):
             columns = [c.strip().lower() for c in m.group(1).split(",")]
             for row in re.finditer(r"\(([^()]*)\)", m.group(2)):
                 values = [v.strip().lower() for v in row.group(1).split(",")]
@@ -321,7 +344,7 @@ def is_open(rule):
 
 def find_firebase(src):
     if src.kind == "rules":
-        for m in re.finditer(r"allow\s+[\w,\s]+(?::\s*if\s+([^;]+))?;", src.code):
+        for m in re.finditer(r"allow\s+[\w,\s]{1,100}(?::\s*if\s+([^;]{1,2000}))?;", src.code):
             rule = re.sub(r"\s+", " ", m.group(1) or "true").strip()
             check = 7 if "firebase.storage" in src.code else 2
             if is_open(rule):
@@ -382,12 +405,16 @@ def endpoints(src):
     else:
         style = "express"
     found = list(ENDPOINTS[style].finditer(src.code))
-    for i, m in enumerate(found):
-        end = found[i + 1].start() if i + 1 < len(found) else len(src.code)
+    shared = re.search(r"\b(?:app|router)\.use\([^\n]{0,300}?(?i:auth|requireUser|session)", src.code)
+    # An endpoint's code runs until the next endpoint or the next app.use(...)
+    stops = sorted([m.start() for m in found] + [m.start() for m in re.finditer(r"\b(?:app|router)\.use\(", src.code)])
+    for m in found:
+        after = bisect.bisect_right(stops, m.start())
+        end = stops[after] if after < len(stops) else len(src.code)
         address = m.group() if style in ("express", "python", "action") else path
         body = src.code[m.start():end]
-        shared = re.search(r"\b(?:app|router)\.use\([^\n]*(?i:auth|requireUser|session)", src.code[:m.start()])
-        yield m.start(), address, ("requireUser\n" if shared else "") + body, open_by_design(style, m.group(), path, body)
+        login_for_all = shared and shared.end() <= m.start()
+        yield m.start(), address, ("requireUser\n" if login_for_all else "") + body, open_by_design(style, m.group(), path, body)
 
 
 def open_by_design(style, header, path, body):
@@ -412,7 +439,7 @@ def find_endpoint_problems(src):
         signed_in = LOGIN.search(body)
         open_ai = AI_CALL.search(body) and not LIMIT.search(body)  # reported below as check 11
         if is_webhook:
-            if not SIGNATURE.search(body) and not SIGNATURE.search(src.code):
+            if not SIGNATURE.search(body) and not src.has(SIGNATURE):
                 yield src.finding(6, pos, "Webhook with no signature check that we can see")
             continue
         if is_admin:
@@ -429,7 +456,7 @@ def find_endpoint_problems(src):
                 yield src.finding(11, pos, "AI endpoint with no usage limit that we can see")
             else:
                 yield src.finding(11, pos, "AI endpoint with no login or usage limit. Strangers could run up your bill", "stop")
-        elif re.search(r"(?i)log-?in|sign-?in|forgot|reset-?password|\botp\b", address) and not LIMIT.search(src.code):
+        elif re.search(r"(?i)log-?in|sign-?in|forgot|reset-?password|\botp\b", address) and not src.has(LIMIT):
             yield src.finding(11, pos, "Login endpoint with no limit on attempts that we can see")
 
 
@@ -465,6 +492,7 @@ PATTERNS = [
     (8, "py", r"(?:subprocess\.\w+|os\.system|os\.popen)\(\s*f['\"]", None, "Value pasted into a shell command. Pass a list instead", None),
     (8, "py", r"(?<![.\w])(?:eval|exec)\(\s*(?!['\"])", None, "Text run as code", None),
     (9, "js", r"dangerouslySetInnerHTML\s*=\s*\{\{\s*__html\s*:(?!\s*['\"])", r"(?i)sanitiz|purify|JSON\.stringify", "Text shown as raw HTML with no cleaning that we can see", None),
+    (9, "js", r"JSON\.stringify\([^;\n]{0,200}\.replace\(\s*/</g\s*,\s*['\"]\\u003c['\"]", None, "This replaces '<' with '<'. Write '\\\\u003c', with two backslashes", None),
     (9, "js html", r"\.innerHTML\s*\+?=(?!=)(?!\s*['\"][^'\"\n]*['\"]\s*;)", r"(?i)sanitiz|purify|JSON\.stringify", "Text shown as raw HTML with no cleaning that we can see", None),
     (9, "js", r"\bv-html\s*=|\{@html\s|\bset:html\s*=", r"(?i)sanitiz|purify|JSON\.stringify", "Text shown as raw HTML with no cleaning that we can see", None),
     (9, "html", r"\{\{[^}\n]*\|\s*safe\b", None, "Text shown as raw HTML with no cleaning that we can see", None),
@@ -475,9 +503,9 @@ PATTERNS = [
     (14, "py", r"\bDEBUG\s*=\s*True\b|\brun\([^)\n]{0,300}debug\s*=\s*True", None, "Debug mode is on", None),
     (14, "js", r"productionBrowserSourceMaps\s*:\s*true", None, "Your original source code is published to visitors", None),
     (14, "js", r"(?:\.json|\.send|Response\.json|new Response)\([^;\n]{0,120}\.stack\b", None, "Error details are sent to visitors", None),
-    (16, "js", r"\bcors\(\s*\{[^}]*origin\s*:\s*(?:true|['\"]\*['\"])[^}]*credentials\s*:\s*true", None, "Any website can make requests as your signed-in users", None),
+    (16, "js", r"\bcors\(\s*\{[^}]{0,300}?origin\s*:\s*(?:true|['\"]\*['\"])[^}]{0,300}?credentials\s*:\s*true", None, "Any website can make requests as your signed-in users", None),
     (16, "js", r"(?i:access-control-allow-origin)['\"]\s*[,:]\s*(?:req|request)\.headers|(?i:access-control-allow-origin)['\"]\s*[,:]\s*origin\b", r"(?i)allowed|allowlist", "Any website's address is accepted. Use a fixed list", None),
-    (16, "py", r"allow_origins\s*=\s*\[\s*['\"]\*['\"]\s*\][^)]*allow_credentials\s*=\s*True", None, "Any website can make requests as your signed-in users", None),
+    (16, "py", r"allow_origins\s*=\s*\[\s*['\"]\*['\"]\s*\][^)]{0,500}allow_credentials\s*=\s*True", None, "Any website can make requests as your signed-in users", None),
 ]
 
 
@@ -554,10 +582,11 @@ def find_project_problems(sources, lockfiles):
         if name == "requirements.txt":
             for m in re.finditer(r"(?m)^([A-Za-z][\w.-]*)(?:\[[^\]]*\])?[ \t]*(?:[><~!][^\n]*)?$", s.raw):
                 yield s.finding(17, m.start(), f"'{m.group(1)}' has no fixed version")
-    if not any(re.search(r"(?i)content-security-policy|helmet\(", s.code) for s in sources if not s.bundle):
+    if not any(re.search(r"(?i)content-security-policy(?!-report-only)|helmet\(", s.code)
+               for s in sources if not s.rel.endswith((".md", ".txt"))):
         for s in sources:
             if re.search(r"(?:^|/)next\.config\.[cm]?[jt]s$", s.rel):
-                yield s.finding(19, 0, "No Content Security Policy found in the code")
+                yield s.finding(19, 0, "No active Content Security Policy found in the code")
 
 
 # ---------- Run and report ----------
@@ -619,7 +648,7 @@ def report(result):
     print("Not checked:")
     for item in [printable(n) for n in result["notes"]] + NOT_CHECKED:
         print(f"  - {item}")
-    print("The numbers match CHECKLIST.md, which has the fixes.")
+    print("The numbers match CHECKLIST.md, which has the fixes: github.com/slashdevhq/ai-built-app-security-audit")
 
 
 def main(argv=None):

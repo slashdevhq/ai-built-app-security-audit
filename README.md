@@ -87,7 +87,7 @@ If you used Lovable, Bolt or Replit, get the code onto your computer first. Conn
 - Reads your code files, and tells you where to look and why.
 - Never changes a file, goes online or runs your code.
 - Never prints a secret. You get the file, the line and the type of key. It opens `.env` files to read the names, and throws the values away.
-- Skips links and other special files, and lists them as "not read".
+- Skips links, other special files, `.claude/skills` and itself, and lists them as "not read".
 - Ends with exit code 1 if something needs a look before launch, so you can use it in automated checks.
 
 **Want to see it work first?** Run it on our made-up app, which is unsafe on purpose:
@@ -158,8 +158,10 @@ The [skill](skills/ai-app-security-audit/SKILL.md) runs the scanner, then has Cl
 ```bash
 mkdir -p ~/.claude/skills
 cp -R skills/ai-app-security-audit ~/.claude/skills/
-cp scan.py ~/.claude/skills/ai-app-security-audit/
+cp scan.py CHECKLIST.md ~/.claude/skills/ai-app-security-audit/
 ```
+
+To use it in one project only, copy the same files to `.claude/skills/ai-app-security-audit/` inside that project. The scanner skips that folder, so it doesn't report on itself.
 
 Open your project in Claude Code and type `/ai-app-security-audit`. It tells Claude to report first, and to change nothing until you ask.
 
@@ -171,7 +173,20 @@ Open your project in Claude Code and type `/ai-app-security-audit`. It tells Cla
 
 That blocks Claude's own file tools, but [a script it runs could still open the file](https://code.claude.com/docs/en/permissions). The safest choice is to keep live keys out of the folder while an AI tool works in it.
 
-**Claude can miss things and be wrong.** We tested the scanner, not how often Claude's review is right. Ask it for the file and line behind each claim. The format follows the [Claude Code skills documentation](https://code.claude.com/docs/en/skills).
+**We tried it once on the sample app.** It was one run with one model, Claude Opus 5.5, on December 19, 2026. We removed the answers and the sample app's README first.
+
+| Claude Code skill, one run | Result |
+|---|---|
+| Planted mistakes found, with the same check and line as our answers | **39 of 41** |
+| Found, but filed under another check | 1: the admin role read from a header, as check 5 instead of 4 |
+| Merged into the result on the line above | 1: the setting that lets a browser use the AI key |
+| The scanner's 3 false alarms | It rejected all three |
+
+**It also found a real mistake in our own "safe" list.** The sample app was meant to escape `<` in a page's structured data, but one missing backslash meant that it did nothing. We fixed the example, and the scanner now looks for that mistake.
+
+**Read this with the same care as the scanner's score.** We wrote the app and the answers, one run isn't an average, and another run could differ. The run also used an earlier version of the instructions. We have since added rules for the two results that didn't match, and we haven't run it again. The findings are in [tests/skill-run.json](tests/skill-run.json), and `python3 tests/score.py` compares them with our answers.
+
+**Claude can miss things and be wrong.** Ask it for the file and line behind each claim. The format follows the [Claude Code skills documentation](https://code.claude.com/docs/en/skills).
 
 **Using another AI tool?** Paste this:
 
@@ -270,10 +285,10 @@ Only on code you own or have permission to review. The scanner reads a folder on
 ## How we wrote and tested this
 
 - **Sources:** each check links to official pages we opened on December 19, 2026, from Supabase, Firebase, Stripe, Next.js, MDN, OWASP and others. The order and the three groups are our own judgment.
-- **Tests:** 33 automated tests cover the scores above, the exit codes, odd files, long lines, and that keys are found but never printed. Run them with `python3 -m unittest discover tests`.
+- **Tests:** 40 automated tests cover the scores above, the installed skill, the exit codes, odd files, long lines, and that keys are found but never printed. Run them with `python3 -m unittest discover tests`.
 - **Noise:** we ran the scanner on three public open-source starter projects. It read 290 files and listed 16 things to look at. We used that to fix a false alarm, and we didn't check whether the rest are real problems.
 - **Fake keys:** every key in this repo is invented and says so.
-- **Not tested:** the checklist examples haven't been run together as one app. We ran the database policy, the git commands, the price and address checks and the browser policy on their own, and compared the rest with the official pages. We didn't run the Supabase backup commands against a real project. Try everything on a test copy first. We also haven't measured how good the Claude review is.
+- **Not tested:** the checklist examples haven't been run together as one app. We ran the database policy, the git commands, the price and address checks and the browser policy on their own, and compared the rest with the official pages. We ran the restore command on a small test database of our own, but we haven't run the Supabase backup and restore against a real project. We also didn't run the npm 12 steps. Try everything on a test copy first. The Claude review was tried once, on our own sample app.
 
 **Found a mistake, a miss or a false alarm?** [Tell us](CONTRIBUTING.md), with made-up code that shows it.
 

@@ -50,7 +50,7 @@
     {"file": "lib/payments.ts", "line_has": "pk_live_", "what": "Stripe publishable key"},
     {"file": "lib/admin-db.ts", "line_has": "SUPABASE_SECRET_KEY", "what": "Secret read from a server-only variable"},
     {"file": "components/Review.tsx", "line_has": "DOMPurify.sanitize", "what": "HTML cleaned before use"},
-    {"file": "components/Review.tsx", "line_has": "JSON.stringify", "what": "Structured data for search engines"},
+    {"file": "components/Review.tsx", "line_has": "JSON.stringify", "what": "Structured data, with < escaped"},
     {"file": "components/LoginForm.tsx", "line_has": "'theme'", "what": "Harmless setting in localStorage"},
     {"file": "supabase/migrations/001_tables.sql", "line_has": "create policy \"own bookings\"", "what": "Policy with an owner check"},
     {"file": "supabase/migrations/001_tables.sql", "line_has": "everyone can read announcements", "what": "Table meant to be public"},
